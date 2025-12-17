@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-# Copyright 2015-2025 Mike Fährmann
+# Copyright 2023-2024 Mike Fährmann
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License version 2 as
@@ -9,403 +9,470 @@
 """Extractors for https://www.linkedin.com/"""
 
 from .common import Extractor, Message
-from .. import text, util
-import json
+from .. import text, util, exception
 import re
-import html
+
+BASE_PATTERN = r"(?:https?://)?(?:www\.)?linkedin\.com"
 
 
 class LinkedinExtractor(Extractor):
-    """Base class for linkedin extractors"""
+    """Base class for LinkedIn extractors"""
 
     category = "linkedin"
-    directory_fmt = ("{category}", "{username}")
-    filename_fmt = "{post_id}_{title}.{extension}"
-    archive_fmt = "{post_id}"
     root = "https://www.linkedin.com"
-    useragent = util.USERAGENT_FIREFOX
-    referer = True
+    request_interval = (1.0, 2.0)
 
     def __init__(self, match):
         Extractor.__init__(self, match)
-        # Handle different URL patterns
-        if len(match.groups()) >= 2:
-            self.post_id = match.group(2)  # Second group is the post ID
-            self.username = match.group(1)
-        else:
-            # For video URLs with only post ID
-            self.post_id = match.group(1)
-            self.username = "linkedin_user"
+        self.item_url = match.group(0)
 
-    def _extract_video_data(self, page):
-        """Extract video sources from page"""
-        video_sources = []
+    def items(self):
+        url = self.item_url
+        page = self.request(url).text
 
-        # Method 1: Look for video element with data-sources attribute
-        video_pattern = re.compile(
-            r'<video[^>]*data-sources="([^"]+)"[^>]*>', re.DOTALL
+        # Remove querystring for simpler regex processing
+        url_clean = url.split("?")[0]
+
+        # Extract post ID from URL - support multiple LinkedIn URL formats
+        post_id_match = re.search(r"-(\d+)-[A-Za-z0-9]+$", url_clean) or re.search(
+            r"/feed/update/urn:li:activity:(\d+)", url_clean
         )
-        match = video_pattern.search(page)
-        if match:
-            try:
-                # Decode HTML entities
-                sources_json = html.unescape(match.group(1))
-                video_sources = json.loads(sources_json)
-                if video_sources:
-                    self.log.debug(
-                        f"Found {len(video_sources)} video sources via data-sources"
-                    )
-                    return video_sources
-            except json.JSONDecodeError:
-                self.log.debug("Failed to parse video sources JSON from data-sources")
 
-        # Method 2: Look for embedded JSON data with video information
-        json_patterns = [
-            r"window\.__INITIAL_DATA__\s*=\s*({.+?});",
-            r'"videoPlayback":\s*({.+?})',
-            r'"streamingMedia":\s*({.+?})',
-            r'"progressiveUrl":\s*"([^"]+)"',
-        ]
+        if not post_id_match:
+            self.log.error("Unable to extract post ID from URL")
+            return
 
-        for pattern in json_patterns:
-            matches = re.findall(pattern, page, re.DOTALL)
-            for match_data in matches:
-                try:
-                    # Decode HTML entities
-                    decoded_data = (
-                        html.unescape(match_data)
-                        if isinstance(match_data, str)
-                        else match_data
-                    )
+        post_id = post_id_match.group(1)
+        self.log.debug(f"Extracting content for post ID: {post_id}")
 
-                    if pattern == json_patterns[3]:  # progressiveUrl pattern
-                        video_sources.append({"src": decoded_data, "type": "video/mp4"})
-                    else:
-                        data = (
-                            json.loads(decoded_data)
-                            if isinstance(decoded_data, str)
-                            else decoded_data
-                        )
-                        extracted = self._extract_video_from_json(data)
-                        if extracted:
-                            video_sources.extend(extracted)
-                except (json.JSONDecodeError, KeyError):
-                    continue
+        # Extract metadata
+        metadata = self._extract_metadata(page, post_id)
+        if not metadata:
+            self.log.warning("Unable to extract metadata, using basic info")
+            metadata = {"post_id": post_id}
 
-        # Method 3: Look for direct video URLs in page
-        url_patterns = [
-            r'https://[^"\']*\.mp4[^"\']*',
-            r'https://media-exp.*\.licdn\.com[^"\']*video[^"\']*',
-        ]
+        # Extract media data
+        media_data = self._extract_media_data(page)
+        if not media_data:
+            self.log.info("No media content found in this post")
+            return
 
-        for pattern in url_patterns:
-            matches = re.findall(pattern, page)
-            for url in matches:
-                # Decode HTML entities in URLs
-                decoded_url = html.unescape(url)
-                if not any(vs.get("src") == decoded_url for vs in video_sources):
-                    video_sources.append({"src": decoded_url, "type": "video/mp4"})
+        # Process each media item
+        for media in media_data:
+            media_type = media.get("type", "unknown")
+            media_url = media.get("url")
 
-        if video_sources:
-            self.log.debug(
-                f"Found {len(video_sources)} video sources via alternative methods"
+            if not media_url:
+                self.log.debug(f"Skipping media item without URL: {media}")
+                continue
+
+            # Create file metadata
+            file_metadata = metadata.copy()
+            file_metadata.update(
+                {
+                    "media_type": media_type,
+                    "media_url": media_url,
+                    "post_id": post_id,
+                }
             )
 
-        return video_sources
+            # Add additional media-specific metadata
+            if media_type == "video":
+                file_metadata.update(
+                    {
+                        "duration": media.get("duration"),
+                        "width": media.get("width"),
+                        "height": media.get("height"),
+                    }
+                )
+            elif media_type == "image":
+                file_metadata.update(
+                    {
+                        "width": media.get("width"),
+                        "height": media.get("height"),
+                    }
+                )
 
-    def _extract_video_from_json(self, data):
-        """Extract video URLs from JSON data structures"""
-        videos = []
+            # Determine filename and directory
+            directory = self._format_directory(metadata)
+            filename = self._format_filename(media, metadata)
 
-        if isinstance(data, dict):
-            # Look for common video URL patterns in the JSON
-            video_keys = [
-                "progressiveUrl",
-                "streamingUrl",
-                "url",
-                "src",
-                "progressiveUrl",
-                "hlsUrl",
-                "dashUrl",
-            ]
+            yield Message.Directory, directory, file_metadata
+            yield (
+                Message.Url,
+                media_url,
+                {
+                    **file_metadata,
+                    "filename": filename,
+                    "extension": self._get_extension(media_url, media_type),
+                },
+            )
 
-            for key in video_keys:
-                if key in data and data[key]:
-                    video_url = data[key]
-                    if isinstance(video_url, str) and video_url.startswith("http"):
-                        videos.append(
-                            {
-                                "src": video_url,
-                                "type": "video/mp4",
-                                "width": data.get("width", 0),
-                                "height": data.get("height", 0),
-                                "bitrate": data.get("bitrate", 0),
-                            }
-                        )
-
-            # Handle nested structures
-            for value in data.values():
-                if isinstance(value, (dict, list)):
-                    nested_videos = self._extract_video_from_json(value)
-                    videos.extend(nested_videos)
-
-        elif isinstance(data, list):
-            for item in data:
-                nested_videos = self._extract_video_from_json(item)
-                videos.extend(nested_videos)
-
-        return videos
-
-    def _extract_metadata(self, page):
-        """Extract metadata from the page"""
-        metadata = {}
+    def _extract_metadata(self, page, post_id):
+        """Extract post metadata"""
+        metadata = {"post_id": post_id}
 
         # Extract title
         title_match = re.search(r"<title[^>]*>([^<]+)</title>", page)
         if title_match:
-            title = title_match.group(1)
-            # Remove LinkedIn suffixes
-            title = re.sub(r"\s*\|\s*[^|]+$", "", title)
-            metadata["title"] = title.strip()
+            title = text.unescape(title_match.group(1))
+            # Clean up title
+            title = re.sub(r"\s*\|\s*LinkedIn$", "", title)
+            metadata["title"] = title
 
         # Extract description
-        desc_match = re.search(
-            r'<meta[^>]*name=["\']description["\'][^>]*content=["\']([^"\']+)["\']',
-            page,
-        )
-        if desc_match:
-            metadata["description"] = desc_match.group(1)
+        desc_patterns = [
+            r'"description":\s*"([^"]+)"',
+            r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']',
+            r'"text":\s*"([^"]{50,})"',  # Longer text fields
+        ]
 
-        # Extract date
-        date_match = re.search(
-            r'<meta[^>]*property=["\']article:published_time["\'][^>]*content=["\']([^"\']+)["\']',
-            page,
-        )
-        if date_match:
-            metadata["date"] = date_match.group(1)
+        for pattern in desc_patterns:
+            match = re.search(pattern, page)
+            if match:
+                description = text.unescape(match.group(1))
+                if len(description) > 20:  # Filter out short/irrelevant descriptions
+                    metadata["description"] = description
+                    break
 
-        # Also try to extract from JSON-LD structured data
-        jsonld_match = re.search(
-            r'<script[^>]*type=["\']application/ld\+json["\'][^>]*>([^<]+)</script>',
-            page,
-        )
-        if jsonld_match:
-            try:
-                jsonld_data = json.loads(jsonld_match.group(1))
-                if isinstance(jsonld_data, dict):
-                    if "headline" in jsonld_data and not metadata.get("title"):
-                        metadata["title"] = jsonld_data["headline"]
-                    if "description" in jsonld_data and not metadata.get("description"):
-                        metadata["description"] = jsonld_data["description"]
-                    if "uploadDate" in jsonld_data and not metadata.get("date"):
-                        metadata["date"] = jsonld_data["uploadDate"]
-                    if "creator" in jsonld_data:
-                        creator = jsonld_data["creator"]
-                        if isinstance(creator, dict) and "name" in creator:
-                            metadata["creator"] = creator["name"]
-            except json.JSONDecodeError:
-                self.log.debug("Failed to parse JSON-LD metadata")
+        # Extract author/username
+        author_patterns = [
+            r'"author":\s*"([^"]+)"',
+            r'"name":\s*"([^"]+)"',
+            r'linkedin\.com/in/([^/?"]+)',
+        ]
 
-        return metadata
+        for pattern in author_patterns:
+            match = re.search(pattern, page)
+            if match:
+                author = text.unescape(match.group(1))
+                if not author.startswith("http"):  # Filter out URLs
+                    metadata["author"] = author
+                    metadata["username"] = author.lower().replace(" ", "_")
+                    break
+
+        # Extract publication date
+        date_patterns = [
+            r'"datePublished":\s*"([^"]+)"',
+            r'"publishTime":\s*"(\d+)"',
+            r'"dateCreated":\s*"([^"]+)"',
+        ]
+
+        for pattern in date_patterns:
+            match = re.search(pattern, page)
+            if match:
+                metadata["date"] = text.unescape(match.group(1))
+                break
+
+        # Extract post text content
+        text_patterns = [
+            r'"commentary":\s*"([^"]{30,})"',
+            r'"text":\s*"([^"]{50,})"',
+            r"<p[^>]*>([^<]{30,})</p>",
+        ]
+
+        for pattern in text_patterns:
+            match = re.search(pattern, page)
+            if match:
+                post_text = text.unescape(match.group(1))
+                if len(post_text) > 30:
+                    metadata["post_text"] = post_text
+                    break
+
+        return metadata if any(k != "post_id" for k in metadata.keys()) else None
+
+    def _extract_media_data(self, page):
+        """Extract video and image data from the page"""
+        media_data = []
+
+        # Method 1: Look for any URL fields and filter for media content
+        url_patterns = [
+            r'"url":\s*"([^"]+)"',
+            r'"src":\s*"([^"]+)"',
+            r'"videoUrl":\s*"([^"]+)"',
+            r'"image":\s*"([^"]+)"',
+            r'"contentUrl":\s*"([^"]+)"',
+        ]
+
+        for pattern in url_patterns:
+            matches = re.findall(pattern, page, re.IGNORECASE)
+            for match in matches:
+                media_url = text.unescape(match)
+
+                # Check if this is a media URL by looking for media indicators
+                url_lower = media_url.lower()
+                is_video = (
+                    any(
+                        indicator in url_lower
+                        for indicator in ["mp4", "mov", "avi", "webm", "video"]
+                    )
+                    or "dms.licdn.com/playlist/vid/" in url_lower
+                    or "/vid/" in url_lower
+                )
+                is_image = (
+                    any(
+                        indicator in url_lower
+                        for indicator in ["jpg", "jpeg", "png", "gif", "webp"]
+                    )
+                    or "media.licdn.com/dms/image/" in url_lower
+                )
+
+                if is_video:
+                    media_data.append(
+                        {
+                            "type": "video",
+                            "url": media_url,
+                            "width": None,
+                            "height": None,
+                        }
+                    )
+                    self.log.debug(f"Found video: {media_url}")
+                elif is_image and self._is_post_content_image(media_url, page):
+                    media_data.append(
+                        {
+                            "type": "image",
+                            "url": media_url,
+                            "width": None,
+                            "height": None,
+                        }
+                    )
+                    self.log.debug(f"Found image: {media_url}")
+
+        # Remove duplicates while preserving order
+        seen_urls = set()
+        unique_media = []
+        for media in media_data:
+            if media["url"] not in seen_urls:
+                seen_urls.add(media["url"])
+                unique_media.append(media)
+
+        return unique_media
+
+    def _is_valid_media_url(self, url):
+        """Check if URL is a valid media URL"""
+        if not url or url.startswith(("data:", "blob:", "javascript:")):
+            return False
+
+        # Check for common media file extensions
+        media_extensions = [
+            ".jpg",
+            ".jpeg",
+            ".png",
+            ".gif",
+            ".webp",
+            ".mp4",
+            ".mov",
+            ".avi",
+            ".webm",
+        ]
+        url_lower = url.lower()
+
+        return any(ext in url_lower for ext in media_extensions)
+
+    def _is_post_content_image(self, image_url, page):
+        """Determine if an image is actual post content vs UI element"""
+        # Skip LinkedIn's static assets and UI elements
+        ui_patterns = [
+            r"logo",
+            r"icon",
+            r"avatar",
+            r"profile-picture",
+            r"thumbnail",
+            r"placeholder",
+            r"sprite",
+            r"branding",
+            r"assets",
+            r"static",
+            r"common",
+            r"ui-",
+            r"btn-",
+            r"nav-",
+        ]
+
+        url_lower = image_url.lower()
+        if any(pattern in url_lower for pattern in ui_patterns):
+            self.log.debug(f"Filtering out UI image: {image_url}")
+            return False
+
+        # Skip very small images (likely icons/thumbnails)
+        if any(
+            size in url_lower for size in ["24x24", "32x32", "48x48", "64x64", "16x16"]
+        ):
+            self.log.debug(f"Filtering out small image: {image_url}")
+            return False
+
+        # Skip profile pictures specifically
+        if "profile-displayphoto" in url_lower:
+            self.log.debug(f"Filtering out profile picture: {image_url}")
+            return False
+
+        # Check if image appears in post content area
+        # This is a heuristic - look for the image URL near post content indicators
+        post_context_patterns = [
+            r'"commentary"[^}]*' + re.escape(image_url),
+            r'"text"[^}]*' + re.escape(image_url),
+            r'"media"[^}]*' + re.escape(image_url),
+            r'"content"[^}]*' + re.escape(image_url),
+        ]
+
+        for pattern in post_context_patterns:
+            if re.search(pattern, page):
+                self.log.debug(f"Image found in post context: {image_url}")
+                return True
+
+        # If we can't determine context, be conservative and include it
+        # but log for debugging
+        self.log.debug(f"Unable to determine context for image: {image_url}")
+        return True
+
+    def _is_thumbnail_or_ui(self, url):
+        """Check if URL is likely a thumbnail or UI element"""
+        url_lower = url.lower()
+
+        # Common thumbnail/UI patterns
+        thumbnail_patterns = [
+            "thumb",
+            "thumbnail",
+            "small",
+            "mini",
+            "tiny",
+            "logo",
+            "icon",
+            "avatar",
+            "profile",
+            "placeholder",
+            "sprite",
+            "branding",
+            "asset",
+            "static",
+            "common",
+        ]
+
+        # Check for thumbnail indicators in URL
+        for pattern in thumbnail_patterns:
+            if pattern in url_lower:
+                return True
+
+        # Check for size indicators that suggest thumbnails
+        size_patterns = [
+            r"\d+x\d+",  # e.g., 100x100
+            r"w\d+",  # e.g., w100
+            r"h\d+",  # e.g., h100
+            r"_s\.",  # e.g., _s.jpg
+            r"_small\.",
+        ]
+
+        for pattern in size_patterns:
+            if re.search(pattern, url_lower):
+                return True
+
+        return False
+
+    def _format_directory(self, metadata):
+        """Format directory path for downloaded files"""
+        # Use username if available, otherwise "unknown_user"
+        username = metadata.get("username", "unknown_user")
+
+        # Clean username for filesystem
+        username = re.sub(r"[^\w\-_.]", "_", username)
+
+        # Create directory format: linkedin/{username}_{post_id}
+        return f"linkedin/{username}_{metadata['post_id']}"
+
+    def _format_filename(self, media, metadata):
+        """Format filename for the media file"""
+        # Start with post ID
+        base_name = metadata["post_id"]
+
+        # Add media type
+        media_type = media.get("type", "media")
+
+        # Add sequence number if multiple files (simple approach)
+        # In a more complex implementation, you'd track the index
+        filename = f"{base_name}_{media_type}"
+
+        return filename
+
+    def _get_extension(self, url, media_type):
+        """Get file extension from URL or media type"""
+        # Try to extract extension from URL
+        url_lower = url.lower()
+        for ext in [
+            ".jpg",
+            ".jpeg",
+            ".png",
+            ".gif",
+            ".webp",
+            ".mp4",
+            ".mov",
+            ".avi",
+            ".webm",
+        ]:
+            if url_lower.endswith(ext):
+                return ext[1:]  # Remove the dot
+
+        # Fallback to media type
+        if media_type == "video":
+            return "mp4"
+        elif media_type == "image":
+            return "jpg"
+
+        return "bin"
 
 
 class LinkedinPostExtractor(LinkedinExtractor):
     """Extractor for LinkedIn posts"""
 
     subcategory = "post"
-    pattern = r"(?:https?://)?(?:www\.)?linkedin\.com/posts/([^/]+)_.*-([0-9]+)"
-    example = "https://www.linkedin.com/posts/username_activity-1234567890-AbCd"
-
-    def items(self):
-        # Add custom headers to mimic browser
-        self.session.headers.update(
+    pattern = BASE_PATTERN + r"/posts/([^/?]+)"
+    test = (
+        (
+            "https://www.linkedin.com/posts/someuser_activity-1234567890",
             {
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-                "Accept-Language": "en-US,en;q=0.9",
-                "Accept-Encoding": "gzip, deflate, br",
-                "DNT": "1",
-                "Connection": "keep-alive",
-                "Upgrade-Insecure-Requests": "1",
-                "Sec-Fetch-Dest": "document",
-                "Sec-Fetch-Mode": "navigate",
-                "Sec-Fetch-Site": "none",
-                "Sec-Fetch-User": "?1",
-                "Sec-Ch-Ua": '"Google Chrome";v="119", "Chromium";v="119", "Not?A_Brand";v="24"',
-                "Sec-Ch-Ua-Mobile": "?0",
-                "Sec-Ch-Ua-Platform": '"macOS"',
-                "Cache-Control": "max-age=0",
-            }
-        )
-
-        page_response = self.request(self.url)
-        page = page_response.text
-
-        # Store cookies for video requests
-        self.cookies = page_response.cookies
-
-        # Extract video data from the page
-        video_data = self._extract_video_data(page)
-        if not video_data:
-            self.log.warning("No video content found")
-            return
-
-        # Check if authentication might be required
-        self.log.info(
-            "Found %d video source(s). Note: LinkedIn videos may require authentication.",
-            len(video_data),
-        )
-        self.log.info(
-            "If downloads fail with 403 errors, try: gallery-dl --cookies cookies.txt <URL>"
-        )
-
-        # Extract metadata
-        metadata = self._extract_metadata(page)
-
-        # Process each video source
-        for video in video_data:
-            video_url = video.get("src")
-            if not video_url:
-                continue
-
-            video_data = {
-                "url": video_url,
-                "post_id": self.post_id,
-                "username": self.username,
-                "title": metadata.get("title", ""),
-                "description": metadata.get("description", ""),
-                "date": metadata.get("date", ""),
-                "width": video.get("width", 0),
-                "height": video.get("height", 0),
-                "bitrate": video.get("data-bitrate", 0),
-                "type": video.get("type", ""),
-            }
-
-            # Set filename from URL
-            text.nameext_from_url(video_url, video_data)
-
-            yield Message.Directory, "", video_data
-
-            # Add custom headers for LinkedIn CDN
-            video_data["_http_headers"] = {
-                "Referer": self.url,
-                "Origin": "https://www.linkedin.com",
-                "Accept": "*/*",
-                "Accept-Language": "en-US,en;q=0.9",
-                "Accept-Encoding": "gzip, deflate, br",
-                "Connection": "keep-alive",
-                "Sec-Fetch-Dest": "empty",
-                "Sec-Fetch-Mode": "cors",
-                "Sec-Fetch-Site": "same-site",
-                "User-Agent": self.session.headers.get(
-                    "User-Agent", util.USERAGENT_FIREFOX
-                ),
-                "X-LinkedIn-Version": "2.0.0",
-                "X-Requested-With": "XMLHttpRequest",
-                "X-Li-Track": '{"clientVersion":"1.0.*"}',
-                "csrf-token": self.cookies.get("JSESSIONID", ""),
-                "li-at": self.cookies.get("li_at", ""),
-            }
-
-            yield Message.Url, video_url, video_data
+                "url": "1234567890",
+                "count": 1,
+            },
+        ),
+        (
+            "https://www.linkedin.com/posts/klassen_i-wrote-some-thoughts-about-feelings-for-activity-7406755884078563328-mLKm?utm_source=social_share_send&utm_medium=member_desktop_web&rcm=ACoAAAkyN_sBOslkonzC5zCQEyrDt7AVDULHCNA",
+            {
+                "url": "7406755884078563328",
+                "count": ">=1",
+            },
+        ),
+    )
+    example = "https://www.linkedin.com/posts/username_activity-1234567890"
 
 
 class LinkedinVideoExtractor(LinkedinExtractor):
-    """Extractor for LinkedIn videos from feed updates"""
+    """Extractor for LinkedIn videos"""
 
     subcategory = "video"
-    pattern = (
-        r"(?:https?://)?(?:www\.)?linkedin\.com/feed/update/urn:li:activity:([0-9]+)"
-    )
-    example = "https://www.linkedin.com/feed/update/urn:li:activity:1234567890"
-
-    def items(self):
-        # Add custom headers to mimic browser
-        self.session.headers.update(
+    pattern = BASE_PATTERN + r"/posts/([^/?]+).*video"
+    test = (
+        (
+            "https://www.linkedin.com/posts/someuser_activity-1234567890-video",
             {
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-                "Accept-Language": "en-US,en;q=0.9",
-                "Accept-Encoding": "gzip, deflate, br",
-                "DNT": "1",
-                "Connection": "keep-alive",
-                "Upgrade-Insecure-Requests": "1",
-                "Sec-Fetch-Dest": "document",
-                "Sec-Fetch-Mode": "navigate",
-                "Sec-Fetch-Site": "none",
-                "Sec-Fetch-User": "?1",
-                "Sec-Ch-Ua": '"Google Chrome";v="119", "Chromium";v="119", "Not?A_Brand";v="24"',
-                "Sec-Ch-Ua-Mobile": "?0",
-                "Sec-Ch-Ua-Platform": '"macOS"',
-                "Cache-Control": "max-age=0",
-            }
-        )
+                "url": "1234567890",
+                "count": 1,
+            },
+        ),
+    )
+    example = "https://www.linkedin.com/posts/username_activity-1234567890"
 
-        page_response = self.request(self.url)
-        page = page_response.text
 
-        # Store cookies for video requests
-        self.cookies = page_response.cookies
+class LinkedinFeedExtractor(LinkedinExtractor):
+    """Extractor for LinkedIn feed updates"""
 
-        # Extract video data from the page
-        video_data = self._extract_video_data(page)
-        if not video_data:
-            self.log.warning("No video content found in feed update")
-            return
-
-        # Check if authentication might be required
-        self.log.info(
-            "Found %d video source(s). Note: LinkedIn videos may require authentication.",
-            len(video_data),
-        )
-        self.log.info(
-            "If downloads fail with 403 errors, try: gallery-dl --cookies cookies.txt <URL>"
-        )
-
-        # Extract metadata
-        metadata = self._extract_metadata(page)
-        metadata["post_id"] = self.post_id
-
-        # Process each video source
-        for video in video_data:
-            video_url = video.get("src")
-            if not video_url:
-                continue
-
-            video_info = {
-                "url": video_url,
-                "post_id": self.post_id,
-                "title": metadata.get("title", f"LinkedIn Video {self.post_id}"),
-                "description": metadata.get("description", ""),
-                "date": metadata.get("date", ""),
-                "width": video.get("width", 0),
-                "height": video.get("height", 0),
-                "bitrate": video.get("bitrate", 0),
-                "type": video.get("type", ""),
-            }
-
-            # Set filename from URL
-            text.nameext_from_url(video_url, video_info)
-
-            yield Message.Directory, "", video_info
-
-            # Add custom headers for LinkedIn CDN
-            video_info["_http_headers"] = {
-                "Referer": self.url,
-                "Origin": "https://www.linkedin.com",
-                "Accept": "*/*",
-                "Accept-Language": "en-US,en;q=0.9",
-                "Accept-Encoding": "gzip, deflate, br",
-                "Connection": "keep-alive",
-                "Sec-Fetch-Dest": "empty",
-                "Sec-Fetch-Mode": "cors",
-                "Sec-Fetch-Site": "same-site",
-                "User-Agent": self.session.headers.get(
-                    "User-Agent", util.USERAGENT_FIREFOX
-                ),
-                "X-LinkedIn-Version": "2.0.0",
-                "X-Requested-With": "XMLHttpRequest",
-                "X-Li-Track": '{"clientVersion":"1.0.*"}',
-                "csrf-token": self.cookies.get("JSESSIONID", ""),
-                "li-at": self.cookies.get("li_at", ""),
-            }
-
-            yield Message.Url, video_url, video_info
+    subcategory = "feed"
+    pattern = BASE_PATTERN + r"/feed/update/urn:li:activity:(\d+)"
+    test = (
+        (
+            "https://www.linkedin.com/feed/update/urn:li:activity:7381400030911500288",
+            {
+                "url": "7381400030911500288",
+                "count": 1,
+            },
+        ),
+    )
+    example = "https://www.linkedin.com/feed/update/urn:li:activity:7381400030911500288"
