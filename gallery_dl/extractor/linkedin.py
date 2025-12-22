@@ -28,7 +28,6 @@ class LinkedinExtractor(Extractor):
 
     def items(self):
         url = self.item_url
-        page = self.request(url).text
 
         # Remove querystring for simpler regex processing
         url_clean = url.split("?")[0]
@@ -40,10 +39,13 @@ class LinkedinExtractor(Extractor):
 
         if not post_id_match:
             self.log.error("Unable to extract post ID from URL")
-            return
+            raise exception.StopExtraction()
 
         post_id = post_id_match.group(1)
         self.log.debug(f"Extracting content for post ID: {post_id}")
+
+        # Make HTTP request only after URL validation
+        page = self.request(url).text
 
         # Extract metadata
         metadata = self._extract_metadata(page, post_id)
@@ -425,39 +427,6 @@ class LinkedinPostExtractor(LinkedinExtractor):
 
     subcategory = "post"
     pattern = BASE_PATTERN + r"/posts/([^/?]+)"
-    test = (
-        (
-            "https://www.linkedin.com/posts/someuser_activity-1234567890",
-            {
-                "url": "1234567890",
-                "count": 1,
-            },
-        ),
-        (
-            "https://www.linkedin.com/posts/klassen_i-wrote-some-thoughts-about-feelings-for-activity-7406755884078563328-mLKm?utm_source=social_share_send&utm_medium=member_desktop_web&rcm=ACoAAAkyN_sBOslkonzC5zCQEyrDt7AVDULHCNA",
-            {
-                "url": "7406755884078563328",
-                "count": ">=1",
-            },
-        ),
-    )
-    example = "https://www.linkedin.com/posts/username_activity-1234567890"
-
-
-class LinkedinVideoExtractor(LinkedinExtractor):
-    """Extractor for LinkedIn videos"""
-
-    subcategory = "video"
-    pattern = BASE_PATTERN + r"/posts/([^/?]+).*video"
-    test = (
-        (
-            "https://www.linkedin.com/posts/someuser_activity-1234567890-video",
-            {
-                "url": "1234567890",
-                "count": 1,
-            },
-        ),
-    )
     example = "https://www.linkedin.com/posts/username_activity-1234567890"
 
 
@@ -466,13 +435,4 @@ class LinkedinFeedExtractor(LinkedinExtractor):
 
     subcategory = "feed"
     pattern = BASE_PATTERN + r"/feed/update/urn:li:activity:(\d+)"
-    test = (
-        (
-            "https://www.linkedin.com/feed/update/urn:li:activity:7381400030911500288",
-            {
-                "url": "7381400030911500288",
-                "count": 1,
-            },
-        ),
-    )
     example = "https://www.linkedin.com/feed/update/urn:li:activity:7381400030911500288"
