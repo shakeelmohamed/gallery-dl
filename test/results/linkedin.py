@@ -29,11 +29,11 @@ __tests__ = (
         "#comment": "posts URL with video content - Found 1 media item",
     },
     {
-        "#url": "https://www.linkedin.com/posts/klassen_i-wrote-some-thoughts-about-feelings-for-activity-7406755884078563328-mLKm?utm_source=social_share_send&utm_medium=member_desktop_web&rcm=ACoAAAkyN_sBOslkonzC5zCQEyrDt7AVDULHCNA",
+        "#url": "https://www.linkedin.com/posts/the-brand-identity-group-ltd_since-2003-nuits-sonores-has-transformed-activity-7404006895822372867-2rvj?utm_source=share&utm_medium=member_desktop&rcm=ACoAAAkyN_sBOslkonzC5zCQEyrDt7AVDULHCNA",
         "#category": ("", "linkedin", "post"),
         "#class": linkedin.LinkedinPostExtractor,
-        "#count": 1,
-        "#comment": "posts URL with multiple photos and querystring - Found 1 media item",
+        "#count": 4,
+        "#comment": "posts URL with multiple photos and querystring - Found 4 media items",
     },
     {
         "#url": "https://www.linkedin.com/posts/groveben_in-a-time-of-agentic-creation-taste-and-ugcPost-7403592769451335681-Jt4n?utm_source=test&utm_medium=test",
