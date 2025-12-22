@@ -21,6 +21,7 @@ class LinkedinExtractor(Extractor):
     category = "linkedin"
     root = "https://www.linkedin.com"
     request_interval = (1.0, 2.0)
+    archive_fmt = "{post_id}_{num}"
 
     def __init__(self, match):
         Extractor.__init__(self, match)
@@ -59,56 +60,58 @@ class LinkedinExtractor(Extractor):
             self.log.info("No media content found in this post")
             return
 
-        # Process each media item
-        for media in media_data:
-            media_type = media.get("type", "unknown")
-            media_url = media.get("url")
+        # Process ALL media items with proper sequencing
+        if media_data:
+            for index, media in enumerate(media_data):
+                media_type = media.get("type", "unknown")
+                media_url = media.get("url")
 
-            if not media_url:
-                self.log.debug(f"Skipping media item without URL: {media}")
-                continue
+                if not media_url:
+                    self.log.debug(f"Skipping media item without URL: {media}")
+                    continue
 
-            # Create file metadata
-            file_metadata = metadata.copy()
-            file_metadata.update(
-                {
-                    "media_type": media_type,
-                    "media_url": media_url,
-                    "post_id": post_id,
-                }
-            )
-
-            # Add additional media-specific metadata
-            if media_type == "video":
+                # Create file metadata for this specific item
+                file_metadata = metadata.copy()
                 file_metadata.update(
                     {
-                        "duration": media.get("duration"),
-                        "width": media.get("width"),
-                        "height": media.get("height"),
-                    }
-                )
-            elif media_type == "image":
-                file_metadata.update(
-                    {
-                        "width": media.get("width"),
-                        "height": media.get("height"),
+                        "media_type": media_type,
+                        "media_url": media_url,
+                        "post_id": post_id,
+                        "num": index + 1,  # Add sequence number
                     }
                 )
 
-            # Determine filename and directory
-            directory = self._format_directory(metadata)
-            filename = self._format_filename(media, metadata)
+                # Add additional media-specific metadata
+                if media_type == "video":
+                    file_metadata.update(
+                        {
+                            "duration": media.get("duration"),
+                            "width": media.get("width"),
+                            "height": media.get("height"),
+                        }
+                    )
+                elif media_type == "image":
+                    file_metadata.update(
+                        {
+                            "width": media.get("width"),
+                            "height": media.get("height"),
+                        }
+                    )
 
-            yield Message.Directory, directory, file_metadata
-            yield (
-                Message.Url,
-                media_url,
-                {
-                    **file_metadata,
-                    "filename": filename,
-                    "extension": self._get_extension(media_url, media_type),
-                },
-            )
+                # Determine filename and directory
+                directory = self._format_directory(metadata)
+                filename = self._format_filename(media, metadata, index)
+
+                yield Message.Directory, directory, file_metadata
+                yield (
+                    Message.Url,
+                    media_url,
+                    {
+                        **file_metadata,
+                        "filename": filename,
+                        "extension": self._get_extension(media_url, media_type),
+                    },
+                )
 
     def _extract_metadata(self, page, post_id):
         """Extract post metadata"""
@@ -240,13 +243,20 @@ class LinkedinExtractor(Extractor):
                     )
                     self.log.debug(f"Found image: {media_url}")
 
-        # Remove duplicates while preserving order
+        # Remove duplicates and filter out poster images while preserving order
         seen_urls = set()
         unique_media = []
         for media in media_data:
-            if media["url"] not in seen_urls:
-                seen_urls.add(media["url"])
-                unique_media.append(media)
+            # Skip duplicates
+            if media["url"] in seen_urls:
+                continue
+
+            # Skip poster images
+            if self._should_skip_as_poster(media, page):
+                continue
+
+            seen_urls.add(media["url"])
+            unique_media.append(media)
 
         return unique_media
 
@@ -370,6 +380,18 @@ class LinkedinExtractor(Extractor):
 
         return False
 
+    def _should_skip_as_poster(self, media, page):
+        """Check if media should be skipped as video poster image"""
+        url = media["url"]
+        url_lower = url.lower()
+
+        # Skip feedshare-thumbnail URLs (video posters)
+        if "feedshare-thumbnail" in url_lower:
+            self.log.debug(f"Filtering video poster: {url}")
+            return True
+
+        return False
+
     def _format_directory(self, metadata):
         """Format directory path for downloaded files"""
         # Use username if available, otherwise "unknown_user"
@@ -381,19 +403,19 @@ class LinkedinExtractor(Extractor):
         # Create directory format: linkedin/{username}_{post_id}
         return f"linkedin/{username}_{metadata['post_id']}"
 
-    def _format_filename(self, media, metadata):
-        """Format filename for the media file"""
+    def _format_filename(self, media, metadata, index):
+        """Format filename for the media file with sequence numbering"""
         # Start with post ID
         base_name = metadata["post_id"]
 
         # Add media type
         media_type = media.get("type", "media")
 
-        # Add sequence number if multiple files (simple approach)
-        # In a more complex implementation, you'd track the index
-        filename = f"{base_name}_{media_type}"
+        # Add sequence number in 01, 02 format
+        sequence = f"{index + 1:02d}"
 
-        return filename
+        # Result: 7403592769451335681_video_01, 7403592769451335681_image_02
+        return f"{base_name}_{media_type}_{sequence}"
 
     def _get_extension(self, url, media_type):
         """Get file extension from URL or media type"""
